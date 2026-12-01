@@ -23,6 +23,7 @@ pub enum Location {
     Local(PathBuf),
     TargetCopy(usize),
     Remote { url: String, rev: String },
+    RemoteHead { url: String },
 }
 
 pub fn quote(value: &str) -> String {
@@ -106,6 +107,10 @@ fn repository_expression(location: &Location) -> Result<String> {
                 quote(rev)
             )
         }
+        Location::RemoteHead { url } => format!(
+            "(builtins.fetchGit {{ url = {}; ref = \"HEAD\"; }}).outPath",
+            quote(url)
+        ),
     })
 }
 

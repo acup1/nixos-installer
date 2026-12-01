@@ -29,7 +29,8 @@ struct Saved {
     repositories: Vec<SourceSpec>,
     selections: Vec<Selected>,
     flake: String,
-    flake_override: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flake_override: Option<String>,
     selector: String,
     gc_after_rebuild: bool,
 }
@@ -41,7 +42,7 @@ fn detected_flake(selector: Option<&Selector>, saved: &Saved, path: &str) -> Res
         .flatten()
         .filter(|reference| !reference.trim().is_empty())
         .unwrap_or_else(|| {
-            if saved.selector == path {
+            if saved.selector == path && saved.flake_override.as_deref().is_none_or(str::is_empty) {
                 saved.flake.clone()
             } else {
                 String::new()
@@ -169,9 +170,7 @@ impl Controller {
             .selector
             .as_ref()
             .is_some_and(|selector| selector.current(selector_path));
-        let same_selector =
-            same_file && self.inspected_host == config::flake_reference(state.host_flake());
-        let previous: HashMap<_, _> = if same_selector || state.mode == Mode::Install {
+        let previous: HashMap<_, _> = if same_file || state.mode == Mode::Install {
             state
                 .modules
                 .iter()
@@ -188,7 +187,7 @@ impl Controller {
         } else {
             HashMap::new()
         };
-        let mut repositories = if !same_selector
+        let mut repositories = if !same_file
             && (self.selector.is_some() || (!update && state.repositories.is_empty()))
         {
             selector
@@ -411,6 +410,9 @@ impl Controller {
                             None => Location::Local(s.checkout.clone()),
                         }
                     }
+                    SourceMode::Pinned if s.spec.follows_remote_head() => Location::RemoteHead {
+                        url: s.spec.repository.clone(),
+                    },
                     SourceMode::Pinned => Location::Remote {
                         url: s.spec.repository.clone(),
                         rev: s.revision.clone().ok_or("Missing source revision")?,
@@ -425,7 +427,7 @@ impl Controller {
             selections: self.selections(s),
             selector: s.selector.clone(),
             flake: s.host_flake().to_owned(),
-            flake_override: s.flake.clone(),
+            flake_override: Some(s.flake.clone()),
             gc_after_rebuild: s.gc_after_rebuild,
         }
     }
@@ -449,13 +451,17 @@ impl Controller {
                     reference: "HEAD".into(),
                     mode: SourceMode::Local,
                 },
-                SourceMode::Pinned if used.contains(&index) => SourceSpec {
-                    reference: source
-                        .revision
-                        .clone()
-                        .unwrap_or_else(|| old.reference.clone()),
-                    ..source.spec.clone()
-                },
+                SourceMode::Pinned
+                    if used.contains(&index) && !source.spec.follows_remote_head() =>
+                {
+                    SourceSpec {
+                        reference: source
+                            .revision
+                            .clone()
+                            .unwrap_or_else(|| old.reference.clone()),
+                        ..source.spec.clone()
+                    }
+                }
                 _ => old.clone(),
             };
             for selected in &mut saved.selections {
@@ -469,17 +475,24 @@ impl Controller {
         saved
     }
 
-    fn save(&mut self, state: &mut Session) -> Result<String> {
-        let path = Path::new(&state.selector);
+    fn prepare_save(&mut self, state: &mut Session) -> Result<()> {
         let selector = self
             .selector
             .as_ref()
             .ok_or("Load an existing selector before saving.")?;
-        if self.inspected_host != config::flake_reference(state.host_flake())
-            || !selector.current(path)
-        {
-            return Err("The host or selector changed. Refresh the catalog before saving.".into());
+        if !selector.current(Path::new(&state.selector)) {
+            return Err("The selector changed. Refresh the catalog before saving.".into());
         }
+        if self.inspected_host != config::flake_reference(state.host_flake()) {
+            self.refresh(state, false)?;
+        }
+        Ok(())
+    }
+
+    fn save(&mut self, state: &mut Session) -> Result<String> {
+        self.prepare_save(state)?;
+        let path = Path::new(&state.selector);
+        let selector = self.selector.as_ref().expect("prepared selector");
         let choices = self.choices(state)?;
         for previous in selector.selections() {
             if let Some(index) = self
@@ -580,7 +593,7 @@ impl Controller {
             }
             let mut saved = self.synchronized_state(state, true);
             saved.flake = format!("/etc/nixos#{}", req.hostname);
-            saved.flake_override.clear();
+            saved.flake_override = None;
             saved.selector = "/etc/nixos/config.nix".into();
             config::create_selector(
                 &dir.join("config.nix"),
@@ -710,15 +723,8 @@ impl Controller {
             }
             Action::Save => self.save(state),
             Action::Rebuild => {
-                let selector = self
-                    .selector
-                    .as_ref()
-                    .ok_or("Load an existing selector before rebuilding.")?;
-                if !selector.current(Path::new(&state.selector)) {
-                    return Err(
-                        "The selector changed. Refresh the catalog before rebuilding.".into(),
-                    );
-                }
+                self.prepare_save(state)?;
+                let selector = self.selector.as_ref().expect("prepared selector");
                 let target = selector.preview_identity(&self.dir, &state.identity, |path| {
                     config::RebuildTarget::resolve(state.host_flake(), path)
                 })?;
@@ -1106,12 +1112,12 @@ fn existing_setup(
         let name = path.to_str().ok_or("Selector path must be UTF-8")?;
         let selector = Selector::read(path)?
             .ok_or_else(|| format!("Selector {} is missing. Restore it or set NIXOS_BASE_CONFIG to an existing selector.", path.display()))?;
-        let flake_override = flake_override
-            .or_else(|| {
-                (saved.selector == name && !saved.flake_override.is_empty())
-                    .then(|| saved.flake_override.clone())
-            })
-            .unwrap_or_default();
+        let flake_override = if saved.selector == name {
+            saved.flake_override.clone().or(flake_override)
+        } else {
+            flake_override
+        }
+        .unwrap_or_default();
         return Ok(Some(ExistingSetup {
             path: name.into(),
             selector,
@@ -1137,7 +1143,13 @@ fn existing_setup(
             saved_selector.display()
         ));
     }
-    if flake_override.is_some() || !saved.flake.is_empty() || !saved.flake_override.is_empty() {
+    if flake_override.is_some()
+        || !saved.flake.is_empty()
+        || saved
+            .flake_override
+            .as_deref()
+            .is_some_and(|path| !path.is_empty())
+    {
         return Err(
             "A host flake was set without a selector. Restore config.nix or set NIXOS_BASE_CONFIG."
                 .into(),
@@ -1704,6 +1716,9 @@ mod controller_tests {
         }
         let fixture = Fixture::new();
         let path = fixture.0.join("config.nix");
+        let alternate = fixture.0.join("alternate host");
+        fs::create_dir(&alternate).unwrap();
+        fs::write(alternate.join("flake.nix"), "{ outputs = { self }: {}; }").unwrap();
         fs::write(fixture.0.join("flake.nix"), "{ outputs = { self }: {}; }").unwrap();
         fs::write(
             &path,
@@ -1717,22 +1732,69 @@ mod controller_tests {
             String::new(),
             path.display().to_string(),
         );
-        let mut editor = controller(&fixture.0.join("state"));
+        let directory = fixture.0.join("state");
+        let state_path = directory.join("state.json");
+        let mut editor = controller(&directory);
         editor.saved.selector = state.selector.clone();
         editor.saved.flake = "/obsolete-host".into();
 
         editor.refresh(&mut state, false).unwrap();
         assert_eq!(state.host_flake(), fixture.0.to_str().unwrap());
-        state.flake = format!("{}#another", state.host_flake());
+        let chosen = format!("{}#another", alternate.display());
+        state.flake = chosen.clone();
         state.identity.hostname = Some("pending-node".into());
-        editor.refresh(&mut state, true).unwrap();
-        assert_eq!(state.identity.hostname.as_deref(), Some("pending-node"));
         editor.save(&mut state).unwrap();
-        assert_eq!(editor.saved.flake_override, state.flake);
+        assert_eq!(editor.inspected_host, alternate.to_str().unwrap());
+        assert_eq!(state.identity.hostname.as_deref(), Some("pending-node"));
         assert_eq!(
             Selector::read(&path).unwrap().unwrap().identity(),
             state.identity
         );
+
+        let reopen = |saved: &Saved| {
+            existing_setup(
+                &fixture.0,
+                &fixture.0,
+                saved,
+                Some(&path),
+                Some("/nh-default".into()),
+                true,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(reopen(&Saved::default()).flake_override, "/nh-default");
+        let mut reloaded = controller(&directory);
+        reloaded.saved = read_saved(&state_path).unwrap().unwrap();
+        let setup = reopen(&reloaded.saved);
+        assert_eq!(setup.flake_override, chosen);
+        let mut state = Session::new(
+            Mode::Configure,
+            vec![],
+            default_request(),
+            setup.flake_override,
+            setup.path,
+        );
+        reloaded.refresh(&mut state, false).unwrap();
+        assert_eq!(state.host_flake(), chosen);
+
+        state.flake = fixture.0.join("missing host").display().to_string();
+        assert!(
+            reloaded
+                .save(&mut state)
+                .unwrap_err()
+                .contains("Host flake is missing")
+        );
+        assert_eq!(
+            reopen(&read_saved(&state_path).unwrap().unwrap()).flake_override,
+            chosen
+        );
+
+        state.flake.clear();
+        reloaded.save(&mut state).unwrap();
+        assert_eq!(state.host_flake(), fixture.0.to_str().unwrap());
+        let saved = read_saved(&state_path).unwrap().unwrap();
+        assert!(reopen(&saved).flake_override.is_empty());
     }
 
     #[test]
@@ -2139,6 +2201,65 @@ mod controller_tests {
         let mut sources = vec![source("other")];
         add_local_sources(&[], &original, &mut sources);
         assert_eq!(sources, [source("other"), source("HEAD")]);
+    }
+
+    #[test]
+    fn saves_explicit_remote_head_alongside_a_pinned_branch() {
+        let fixture = Fixture::new();
+        let root = fixture.0.canonicalize().unwrap();
+        let path = root.join("config.nix");
+        fs::write(&path, "{ inputs }: { modules = []; }").unwrap();
+        let module = root.join("demo");
+        fs::create_dir(&module).unwrap();
+        fs::write(module.join("default.nix"), "{}").unwrap();
+        fs::write(module.join("module.json"), r#"{"schemaVersion":1,"title":"Demo","description":"Test module","layers":{"home":["linux","darwin"]}}"#).unwrap();
+        let modules = catalog::read_checkout(&root).unwrap();
+        let repositories = ["HEAD", "main"]
+            .into_iter()
+            .map(|reference| SourceSpec {
+                repository: "https://example.invalid/modules.git".into(),
+                reference: reference.into(),
+                mode: SourceMode::Pinned,
+            })
+            .collect::<Vec<_>>();
+        let sha = "1234567890123456789012345678901234567890";
+        let mut editor = controller(&root.join("state"));
+        editor.loaded = repositories.clone();
+        editor.sources = repositories
+            .iter()
+            .map(|spec| CatalogSource {
+                spec: spec.clone(),
+                checkout: root.clone(),
+                revision: Some(sha.into()),
+                modules: modules.clone(),
+            })
+            .collect();
+        editor.selector = Selector::read(&path).unwrap();
+        editor.inspected_host = root.display().to_string();
+        let mut state = Session::new(
+            Mode::Configure,
+            repositories,
+            default_request(),
+            root.display().to_string(),
+            path.display().to_string(),
+        );
+        state.modules = (0..2)
+            .map(|repository| ModuleRow {
+                repository,
+                module: modules[0].clone(),
+                selected: true,
+                values: Settings::new(),
+            })
+            .collect();
+        editor.save(&mut state).unwrap();
+
+        let selector = Selector::read(&path).unwrap().unwrap();
+        assert_eq!(selector.repositories().unwrap()[0].reference, "HEAD");
+        assert_eq!(selector.repositories().unwrap()[1].reference, sha);
+        assert_eq!(selector.selections()[0].source.reference, "HEAD");
+        let rendered = fs::read_to_string(path).unwrap();
+        assert!(rendered.contains("ref = \"HEAD\";"));
+        assert!(rendered.contains(&format!("rev = \"{sha}\";")));
     }
 
     #[test]

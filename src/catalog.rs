@@ -27,6 +27,12 @@ pub struct SourceSpec {
     pub mode: SourceMode,
 }
 
+impl SourceSpec {
+    pub fn follows_remote_head(&self) -> bool {
+        self.mode == SourceMode::Pinned && self.reference == "HEAD"
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum LocalUpdateStatus {
     Available(LocalUpdate),
@@ -943,6 +949,10 @@ fn cache_id(spec: &SourceSpec, local_revision: Option<&str>) -> String {
     format!("{:016x}", hasher.finish())
 }
 
+fn remote_head_path(cache: &Path, spec: &SourceSpec) -> PathBuf {
+    cache.join(format!("{}.head", cache_id(spec, None)))
+}
+
 fn ensure_directory(path: &Path) -> Result<(), String> {
     if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
         return Err(format!("Ожидался обычный каталог: {}", path.display()));
@@ -1140,6 +1150,9 @@ pub fn discover_updated(spec: &SourceSpec, cache: &Path) -> Result<CatalogSource
     };
     let mut source = discover(&pinned, cache)?;
     source.spec.reference.clone_from(&spec.reference);
+    if source.spec.follows_remote_head() {
+        crate::config::atomic(&remote_head_path(cache, &source.spec), rev.as_bytes())?;
+    }
     Ok(source)
 }
 
@@ -1213,7 +1226,32 @@ fn discover_with_network(
         }
     } else {
         spec.repository = remote_url(&spec.repository)?;
-        cached_checkout(&spec, cache, &selector, &spec.repository, None, allow_fetch)?
+        let cached_head = if spec.follows_remote_head() {
+            let path = remote_head_path(cache, &spec);
+            match fs::read_to_string(&path) {
+                Ok(revision) if is_commit_id(&revision) => Some(SourceSpec {
+                    reference: revision,
+                    ..spec.clone()
+                }),
+                Ok(_) => return Err(format!("Invalid cached remote HEAD at {}", path.display())),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(format!("Reading {}: {error}", path.display())),
+            }
+        } else {
+            None
+        };
+        let checkout_spec = cached_head.as_ref().unwrap_or(&spec);
+        let checkout_ref = cached_head
+            .as_ref()
+            .map_or(selector.as_str(), |head| head.reference.as_str());
+        cached_checkout(
+            checkout_spec,
+            cache,
+            checkout_ref,
+            &spec.repository,
+            None,
+            allow_fetch,
+        )?
     };
 
     let modules = read_checkout(&checkout)?;
@@ -1561,6 +1599,41 @@ mod tests {
         let mut unsupported = local_source(&repository, "HEAD");
         unsupported.mode = SourceMode::Pinned;
         assert!(discover(&unsupported, &cache).is_err());
+    }
+
+    #[test]
+    fn remote_head_reopens_the_last_refreshed_snapshot() {
+        let fixture = Fixture::new();
+        let repository = fixture.repository("repo");
+        let cache = fixture.0.join("cache");
+        let spec = SourceSpec {
+            repository: "https://example.invalid/modules.git".into(),
+            reference: "HEAD".into(),
+            mode: SourceMode::Pinned,
+        };
+        for module in ["original", "added"] {
+            write_module(&repository, module, MANIFEST);
+            let revision = commit(&repository);
+            let pin = SourceSpec {
+                reference: revision.clone(),
+                ..spec.clone()
+            };
+            let (checkout, _) = cached_checkout(
+                &pin,
+                &cache,
+                &revision,
+                repository.to_str().unwrap(),
+                Some(&revision),
+                true,
+            )
+            .unwrap();
+            crate::config::atomic(&remote_head_path(&cache, &spec), revision.as_bytes()).unwrap();
+            let reopened = discover_cached(&spec, &cache).unwrap();
+            assert_eq!(reopened.spec, spec);
+            assert_eq!(reopened.checkout, checkout);
+            assert_eq!(reopened.revision, Some(revision));
+            assert!(reopened.modules.iter().any(|entry| entry.path == module));
+        }
     }
 
     #[test]

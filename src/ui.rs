@@ -761,7 +761,7 @@ impl Ui {
                         Field::Source(i),
                     ));
                     rows.push(Row::action(
-                        format!("Source mode        {}", source_mode(repo.mode)),
+                        format!("Source mode        {}", source_mode(repo)),
                         Control::ToggleSource(i),
                     ));
                     rows.push(Row::field(
@@ -794,7 +794,7 @@ impl Ui {
                     .iter()
                     .any(|repo| repo.mode == SourceMode::Pinned)
                 {
-                    rows.push(Row::note("Pinned sources reuse their saved checkout. Change the ref to load another revision."));
+                    rows.push(Row::note("Use HEAD to follow the remote default branch. Branches, tags and commits are saved as pins."));
                 }
                 if self.calamares {
                     rows.push(Row::action(
@@ -1268,7 +1268,6 @@ impl Ui {
         match state.mode {
             Mode::Configure => {
                 let selector_valid = PathBuf::from(&state.selector).is_absolute();
-                let can_rebuild = selector_valid && !state.host_flake().trim().is_empty();
                 rows.insert(
                     0,
                     if selector_valid {
@@ -1281,13 +1280,13 @@ impl Ui {
                 );
                 rows.insert(
                     1,
-                    if can_rebuild {
+                    if selector_valid {
                         Row::action("Rebuild", Control::Send(Action::Rebuild))
                     } else {
-                        Row::note("Rebuild unavailable · load a selector with flakeDir")
+                        Row::note("Rebuild unavailable · set an absolute selector path")
                     },
                 );
-                if can_rebuild {
+                if selector_valid {
                     let mark = if state.gc_after_rebuild {
                         "[×]"
                     } else {
@@ -3119,9 +3118,10 @@ fn target_platform(mode: Mode) -> Platform {
     }
 }
 
-fn source_mode(mode: SourceMode) -> &'static str {
-    match mode {
+fn source_mode(spec: &SourceSpec) -> &'static str {
+    match spec.mode {
         SourceMode::Local => "Local / updateable",
+        SourceMode::Pinned if spec.follows_remote_head() => "Remote Git · follows HEAD",
         SourceMode::Pinned => "Pinned remote Git",
     }
 }
