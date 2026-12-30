@@ -1001,6 +1001,12 @@ fn nix_json_with_network<T: for<'de> Deserialize<'de>>(
             "--option",
             "allow-import-from-derivation",
             "false",
+            "--option",
+            "substitute",
+            "false",
+            "--option",
+            "accept-flake-config",
+            "false",
             "--expr",
             expression,
         ])
@@ -1124,6 +1130,47 @@ pub struct RebuildTarget {
     name: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct BuildCaches {
+    substituters: String,
+    trusted_substituters: String,
+    trusted_public_keys: String,
+}
+
+impl BuildCaches {
+    fn apply(&self, command: &mut Command) {
+        command.args([
+            "--option",
+            "accept-flake-config",
+            "false",
+            "--option",
+            "substituters",
+            &self.substituters,
+            "--option",
+            "trusted-substituters",
+            &self.trusted_substituters,
+            "--option",
+            "trusted-public-keys",
+            &self.trusted_public_keys,
+        ]);
+    }
+}
+
+fn nix_store_is_trusted() -> bool {
+    crate::read_command::output(Command::new("nix").args([
+        "--extra-experimental-features",
+        "nix-command",
+        "store",
+        "ping",
+        "--json",
+    ]))
+    .ok()
+    .filter(|output| output.status.success())
+    .and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok())
+    .is_some_and(|info| info["trusted"].as_bool() == Some(true))
+}
+
 impl RebuildTarget {
     pub fn resolve(flake: &str, selector: &Path) -> Result<Self> {
         Self::resolve_for(flake, selector, HostPlatform::current())
@@ -1183,9 +1230,52 @@ impl RebuildTarget {
         })
     }
 
-    fn command(&self, selector: &Path, root: bool) -> Command {
-        let mut command = if root && self.platform == HostPlatform::Linux {
-            let mut command = Command::new("nixos-rebuild");
+    fn build_caches(&self, selector: &Path) -> Result<Option<BuildCaches>> {
+        nix_json(
+            selector,
+            &format!(
+                r#"let
+                    flake = builtins.getFlake {};
+                    outputs = builtins.getAttr {} flake;
+                    host = builtins.getAttr {} outputs;
+                    settings = host.config.nix.settings or null;
+                    words = value:
+                      if builtins.isList value then builtins.concatStringsSep " " value else value;
+                    setting = name: default:
+                      let
+                        base = settings.${{name}} or default;
+                        extra = settings.${{"extra-" + name}} or [];
+                      in if extra == [] || extra == "" then words base else words base + " " + words extra;
+                  in if settings == null then null else {{
+                    substituters = setting "substituters" ["https://cache.nixos.org/"];
+                    trusted-substituters = setting "trusted-substituters" [];
+                    trusted-public-keys = setting "trusted-public-keys"
+                      ["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="];
+                  }}"#,
+                quote(&self.flake),
+                quote(self.platform.outputs()),
+                quote(&self.name),
+            ),
+        )
+    }
+
+    fn command(&self, selector: &Path, root: bool, elevate: bool) -> Command {
+        let native = match self.platform {
+            HostPlatform::Linux => "nixos-rebuild",
+            HostPlatform::Darwin => "darwin-rebuild",
+        };
+        let mut command = if elevate || root && self.platform == HostPlatform::Linux {
+            let mut command = if elevate {
+                let mut sudo = Command::new("sudo");
+                sudo.args([
+                    "--preserve-env=NIXOS_BASE_CONFIG",
+                    "--",
+                    &format!("/run/current-system/sw/bin/{native}"),
+                ]);
+                sudo
+            } else {
+                Command::new(native)
+            };
             command.args([
                 "switch",
                 "--flake",
@@ -1212,8 +1302,15 @@ impl RebuildTarget {
     }
 
     pub fn rebuild(&self, selector: &Path, gc_after_rebuild: bool) -> Result<()> {
-        let status = self
-            .command(selector, unsafe { libc::geteuid() } == 0)
+        let caches = self.build_caches(selector)?;
+        let root = unsafe { libc::geteuid() } == 0;
+        // The daemon can ignore new substituters and signing keys from untrusted clients.
+        let elevate = caches.is_some() && !root && !nix_store_is_trusted();
+        let mut command = self.command(selector, root, elevate);
+        if let Some(caches) = caches {
+            caches.apply(&mut command);
+        }
+        let status = command
             .status()
             .map_err(|e| format!("Could not start the system rebuild: {e}"))?;
         if !status.success() {
@@ -1350,7 +1447,7 @@ mod selector_tests {
         );
         let darwin = RebuildTarget::resolve_for(&flake, &selector, HostPlatform::Darwin).unwrap();
         assert!(darwin.flake.starts_with("path:") && darwin.flake.ends_with("/host%20flake"));
-        let command = darwin.command(&selector, false);
+        let command = darwin.command(&selector, false, false);
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
             [
@@ -1372,10 +1469,10 @@ mod selector_tests {
         let linux = RebuildTarget::resolve_for(&flake, &selector, HostPlatform::Linux).unwrap();
         assert_eq!(linux.name, "nixos");
         assert_eq!(
-            linux.command(&selector, true).get_program(),
+            linux.command(&selector, true, false).get_program(),
             "nixos-rebuild"
         );
-        assert_eq!(linux.command(&selector, false).get_program(), "nh");
+        assert_eq!(linux.command(&selector, false, false).get_program(), "nh");
         let explicit =
             RebuildTarget::resolve_for(&format!("{flake}#other"), &selector, HostPlatform::Darwin)
                 .unwrap();
@@ -1392,6 +1489,79 @@ mod selector_tests {
         fs::write(&selector, "{...}: { hostName = \"machine\"; }").unwrap();
         let fresh = RebuildTarget::resolve_for(&flake, &selector, HostPlatform::Linux).unwrap();
         assert_eq!(fresh.name, "machine");
+    }
+
+    #[test]
+    fn first_rebuild_uses_caches_from_the_saved_selector() {
+        if !nix_available() {
+            return;
+        }
+        let fixture = Fixture::new();
+        let selector = fixture.0.join("config.nix");
+        let old_cache = "https://old.cachix.org";
+        fs::write(
+            fixture.0.join("flake.nix"),
+            r#"{
+              outputs = { self }: let
+                cfg = import (builtins.toPath (builtins.getEnv "NIXOS_BASE_CONFIG")) {};
+                target.config.nix.settings = {
+                  substituters = [ "https://cache.nixos.org" ] ++
+                    (if cfg.enableCache then [ "https://old.cachix.org" ] else []);
+                  trusted-substituters = if cfg.enableCache then [ "https://old.cachix.org" ] else [];
+                  trusted-public-keys = [ "official:key" ] ++
+                    (if cfg.enableCache then [ "old.cachix.org-1:key" ] else []);
+                  extra-substituters = [ "https://other.invalid" ];
+                };
+              in {
+                nixosConfigurations.host = target;
+                darwinConfigurations.host = target;
+              };
+            }"#,
+        )
+        .unwrap();
+        fs::write(&selector, "{...}: { enableCache = true; }").unwrap();
+        let host = format!("{}#host", fixture.0.display());
+        for platform in [HostPlatform::Linux, HostPlatform::Darwin] {
+            fs::write(&selector, "{...}: { enableCache = true; }").unwrap();
+            let target = RebuildTarget::resolve_for(&host, &selector, platform).unwrap();
+            let enabled = target.build_caches(&selector).unwrap().unwrap();
+            assert!(enabled.substituters.contains(old_cache));
+            assert_eq!(enabled.trusted_substituters, old_cache);
+            assert!(enabled.trusted_public_keys.contains("old.cachix.org-1:key"));
+
+            // Rebuild saves the selector before obtaining cache flags. Simulate a daemon
+            // whose running configuration still contains the just-disabled cache.
+            fs::write(&selector, "{...}: { enableCache = false; }").unwrap();
+            let mut command = target.command(&selector, false, true);
+            command.env("NIX_CONFIG", format!("substituters = {old_cache}"));
+            target
+                .build_caches(&selector)
+                .unwrap()
+                .unwrap()
+                .apply(&mut command);
+            let args = command.get_args().collect::<Vec<_>>();
+            assert_eq!(command.get_program(), "sudo");
+            let native = if platform == HostPlatform::Linux {
+                "nixos-rebuild"
+            } else {
+                "darwin-rebuild"
+            };
+            assert_eq!(
+                args[2],
+                format!("/run/current-system/sw/bin/{native}").as_str()
+            );
+            assert!(args.ends_with(&[
+                "--option".as_ref(),
+                "substituters".as_ref(),
+                "https://cache.nixos.org https://other.invalid".as_ref(),
+                "--option".as_ref(),
+                "trusted-substituters".as_ref(),
+                "".as_ref(),
+                "--option".as_ref(),
+                "trusted-public-keys".as_ref(),
+                "official:key".as_ref(),
+            ]));
+        }
     }
 
     #[test]
